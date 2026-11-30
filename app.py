@@ -544,6 +544,7 @@ def apply_corner_compensation(segments, tool_radius):
                         if _tA < -1e-9 or _tB < -1e-9:
                             segB['comp_warn'] = ('takım yarıçapı iç köşeye sığmıyor: kompanzeli yollar blok '
                                                  'içinde kesişmiyor (kısa blok / dar köşe)')
+                            segB['comp_bad'] = 'A' if _tA < -1e-9 else 'B'   # kompanzeli yolu ters dönen blok
                             P = None
                     if P is not None:
                         if segA['kind'] == 'arc':
@@ -1719,7 +1720,7 @@ def apply_sinumerik_corners(segs, R, ins_limit=10.0, skip_arcs=True):
         i = 0
         while i < len(segs):
             s_ = segs[i]
-            if comp(s_) and s_.get('kind') == 'arc' and float(s_.get('orig_radius') or 1e9) < R - 1e-9 \
+            if comp(s_) and s_.get('kind') == 'arc' and float(s_.get('orig_radius') or 1e9) < R - 1e-6 \
                     and float(s_.get('radius') or 0) <= 0.02:
                 ia = next((j for j in range(i - 1, -1, -1) if segs[j]['type'] == 'move' and segs[j].get('kind') != 'fillet'), None)
                 ib = next((j for j in range(i + 1, len(segs)) if segs[j]['type'] == 'move' and segs[j].get('kind') != 'fillet'), None)
@@ -1739,6 +1740,78 @@ def apply_sinumerik_corners(segs, R, ins_limit=10.0, skip_arcs=True):
                     i = ia + 1
                     continue
             i += 1
+    # 2c) yarıçapı takım yarıçapına EŞİT iç yay: kompanzeli yay tek noktaya (yay merkezine) iner. Sinumerik önceki
+    #     doğruyu kendi dik ofset noktasında bitirir, yay bloğunda bu noktadan yay merkezine gider (makine videosu).
+    if R > 0:
+        for i, s_ in enumerate(segs):
+            if not (comp(s_) and s_.get('kind') == 'arc' and abs(float(s_.get('orig_radius') or 1e9) - R) <= 1e-6
+                    and float(s_.get('radius') or 0) <= 0.02 and s_.get('center') is not None):
+                continue
+            ia = next((j for j in range(i - 1, -1, -1) if segs[j]['type'] == 'move' and segs[j].get('kind') != 'fillet'), None)
+            if ia is None or not comp(segs[ia]) or segs[ia].get('approach') or segs[ia].get('kind') != 'line':
+                continue
+            A = segs[ia]
+            O = np.asarray(A.get('orig_points') or [], float)
+            if len(O) < 2:
+                continue
+            o0, o1 = np.asarray(A.get('orig_start', O[0]), float), np.asarray(A.get('orig_end', O[-1]), float)
+            d = o1 - o0; Ld = float(np.hypot(*d))
+            if Ld < 1e-9:
+                continue
+            d = d / Ld
+            w = np.asarray(A['points'][0], float) - o0
+            n = w - (w @ d) * d
+            if float(np.hypot(*n)) < 1e-9:
+                continue
+            n = n / float(np.hypot(*n))
+            E = o1 + n * R
+            _set_end(A, E, True)
+            C = np.asarray(s_['center'], float)
+            nxt = next((j for j in range(i + 1, len(segs)) if segs[j]['type'] == 'move' and segs[j].get('kind') != 'fillet'), None)
+            P = [tuple(E), tuple(C)]
+            if nxt is not None and comp(segs[nxt]):
+                q = np.asarray(segs[nxt]['points'][0], float)
+                if float(np.hypot(*(q - C))) > 1e-6:
+                    P.append(tuple(q))
+            s_['points'] = [tuple(map(float, p_)) for p_ in P]
+            _retime(s_)
+            for j in range(ia + 1, i):                          # aradaki geçiş yayları kaldırılır
+                if segs[j]['type'] == 'move' and segs[j].get('kind') == 'fillet':
+                    segs[j]['points'] = [tuple(E), tuple(E)]; segs[j]['duration'] = 0.0
+            s_.pop('comp_warn', None)
+            notes.append(f"satır {(s_.get('line') or 0) + 1}: iç yayın yarıçapı takım yarıçapına eşit ({R:g}) — kompanzeli yay "
+                         f"tek nokta (yay merkezi); önceki blok dik ofset noktasında bitirildi (makinedeki gibi).")
+    # 2b) kompanzeli yolu ters dönen kısa doğru bloklar (Sinumerik darboğaz algılama): blok atlanır,
+    #     önceki ve sonraki bloğun kompanzeli yolları kesişim noktasında birleştirilir
+    if skip_arcs and R > 0:
+        for _it in range(len(segs)):
+            bi = next((i for i, x in enumerate(segs) if comp(x) and x.get('comp_bad')), None)
+            if bi is None:
+                break
+            sB = segs[bi]
+            mv = [i for i, x in enumerate(segs) if x['type'] == 'move' and x.get('kind') != 'fillet']
+            k = mv.index(bi) if bi in mv else -1
+            di = (mv[k - 1] if k > 0 else None) if sB['comp_bad'] == 'A' else bi      # atlanacak blok
+            sB.pop('comp_bad', None)
+            if di is None or k < 0:
+                continue
+            kd = mv.index(di)
+            ia = mv[kd - 1] if kd > 0 else None
+            ib = mv[kd + 1] if kd + 1 < len(mv) else None
+            if ia is None or ib is None or not (comp(segs[ia]) and comp(segs[ib]) and comp(segs[di])) \
+                    or segs[ia].get('approach') or segs[di].get('kind') != 'line':
+                continue
+            sD = segs[di]
+            ref = np.asarray(sD['points'][0], float)
+            L = float(np.hypot(*(np.asarray(sD['points'][-1], float) - ref)))
+            if _join_at(segs[ia], segs[ib], ref, 3 * R + L):
+                ln = (sD.get('line') or 0) + 1
+                segs[ia].pop('comp_warn', None); segs[ib].pop('comp_warn', None)
+                segs[ib]['_prog_prefix'] = list(segs[ib].get('_prog_prefix') or []) + _prog_pts(sD)
+                notes.append(f"satır {ln}: kompanzeli yolu ters dönüyor (takım yarıçapı bu kısa bloğa / dar köşeye "
+                             f"sığmıyor) — blok atlandı, önceki ve sonraki blok kesişim noktasında birleştirildi (makinedeki gibi).")
+                drop = {di} | {j for j in range(ia + 1, ib) if segs[j]['type'] == 'move' and segs[j].get('kind') == 'fillet'}
+                segs = [x for j, x in enumerate(segs) if j not in drop]
     # 1) küçük açılı dış köşelerde geçiş yayı yerine kesişim noktası
     if ins_limit and ins_limit > 0:
         out, i = [], 0
