@@ -825,7 +825,8 @@ DIA_AXIS_CHOICES = [('Yatay eksen', 'X'), ('Dikey eksen', 'Y'), ('İkisi de', 'X
 CH_STRIDE = 8                       # kanal başına bileşen: x0,y0,tr,fd,y_offset,code,dia_mode,dia_axis
 MOLD_START = N_CH * CH_STRIDE       # 24: kalıp x0,y0,code,dia_mode,dia_axis
 XOFF_START = MOLD_START + 5 + 1 + 1 + 8 + 4 + 9   # 52: kanal X offsetleri (sonradan eklendi, eski sıralar bozulmasın)
-N_CFG = XOFF_START + N_CH   # 55 = 52 + 3 X offset; 52: … + malzeme esnemesi(4: E, akma, çap katsayısı, sabit uç) + kuvvet(9: devir, k_f0, C, n, η, makara çapı, makara sayısı, β, rijitlik); kalıp(5) + çizilen yol modu + G0 hızı + eksenler(8: DXF X, DXF Y, G42 yönü, G42 tarafı, takım referansı, profile göre kompanzasyon, köşe kesişim açısı, küçük iç yayı atla)
+ACT_START = XOFF_START + N_CH   # 55: kanal aktif / pasif (3)
+N_CFG = ACT_START + N_CH   # 58 = 52 + 3 X offset + 3 aktif; 52: … + malzeme esnemesi(4: E, akma, çap katsayısı, sabit uç) + kuvvet(9: devir, k_f0, C, n, η, makara çapı, makara sayısı, β, rijitlik); kalıp(5) + çizilen yol modu + G0 hızı + eksenler(8: DXF X, DXF Y, G42 yönü, G42 tarafı, takım referansı, profile göre kompanzasyon, köşe kesişim açısı, küçük iç yayı atla)
 N_OPT = 13                          # grafik seçenekleri: yazı boyutu, kaydırma, yatay ad, dikey ad, radüs izi, iz sınırı,
                                     # ön form: kullan, kaydırma X, kaydırma Y, seçili katmanlar, model, radyal eksen, simülasyon
 
@@ -859,6 +860,7 @@ def cfg_from_values(v):
             'fd': _num(v[b + 3], 1000.0), 'y_offset': _num(v[b + 4]),
             'code': v[b + 5] or '', 'dia_mode': dm, 'dia_axis': da,
             'x_offset': _num(v[XOFF_START + k]),
+            'active': (v[ACT_START + k] is not False) if len(v) > ACT_START + k else True,
         })
     m = MOLD_START
     dm, da = _dia(v[m + 3], v[m + 4])
@@ -1332,7 +1334,7 @@ def build_channels_cfg(cfg):
                      "hesaplanamadı, programlanan yol kullanılıyor.")
     channels_segments, start_points, radii = [], [], []
     for ci, ch in enumerate(cfg['channels']):
-        cmds, x0, y0, nn = program_cmds(ch['code'], ch['x0'], ch['y0'], ch.get('dia_mode'), ch.get('dia_axis'),
+        cmds, x0, y0, nn = program_cmds(ch['code'] if ch.get('active', True) else '', ch['x0'], ch['y0'], ch.get('dia_mode'), ch.get('dia_axis'),
                                         pc, f"Kanal {ci + 1}")
         notes.extend(nn)
         n = _dia_note(f"Kanal {ci + 1}", ch, pc)
@@ -1379,7 +1381,14 @@ def build_channels_cfg(cfg):
                          f"eğik ve yay bölgelerde makara yola girer / yoldan ayrılır. Konturdan önce bir yaklaşma "
                          f"satırına G42 (veya G41) yazın, örn. 'G42 G0 Z.. X..'.")
     _tl, _T, sync_notes = synchronize_marks(channels_segments)
-    notes.extend(sync_notes)
+    off_ch = [ci_ + 1 for ci_, ch_ in enumerate(cfg['channels']) if not ch_.get('active', True)]
+    for sn in sync_notes:                       # pasif kanala yapılan beklemeler: uyarı yerine kısa not
+        body = re.sub(r'^\s*(Uyarı|⚠️)\s*:?\s*', '', sn)
+        hit = [k for k in off_ch if re.search(rf"\b[Kk]anal {k}\b(?!,)", body)]
+        notes.append(f"Not: {body.split(' için')[0].strip()}: kanal {', '.join(map(str, hit))} pasif — "
+                     f"bu kanalla senkronizasyon (WAIT) atlandı." if hit else sn)
+    if off_ch:
+        notes.append(f"Pasif kanal: {', '.join(map(str, off_ch))} (program saklı, simülasyona katılmıyor).")
     return channels_segments, start_points, radii, mold_points, "\n".join(notes)
 
 
@@ -5649,6 +5658,7 @@ def config_to_json_dict(cfg, fps, speed, ac_start, ac_end, ac_step, opts, prefor
     for idx, ch in enumerate(cfg['channels']):
         data['channels'].append({'channel_id': idx + 1, 'x0': ch['x0'], 'y0': ch['y0'], 'tr': ch['tr'],
                                  'fd': ch['fd'], 'x_offset': ch.get('x_offset', 0.0), 'y_offset': ch['y_offset'],
+                                 'active': bool(ch.get('active', True)),
                                  'code': ch['code'],
                                  'dia_mode': ch['dia_mode'], 'dia_axis': ch['dia_axis']})
         te = (tools or {}).get(str(idx))
@@ -5686,6 +5696,9 @@ def json_dict_to_updates(data, gr_update):
         ups.append(gr_update(value=mat[key]) if key in mat else gr_update())
     for k in range(N_CH):                               # kanal X offsetleri
         ups.append(pick(chans[k] if k < len(chans) else {}, 'x_offset'))
+    for k in range(N_CH):                               # kanal aktif / pasif (eski JSON: aktif)
+        _c = chans[k] if k < len(chans) else {}
+        ups.append(gr_update(value=bool(_c.get('active', True))))
     ups.append(pick(st, 'fps'))
     ups.append(pick(st, 'speed'))
     ac = data.get('autocad', {}) or {}
@@ -6360,6 +6373,7 @@ function updateCNC(){
   if(!CN) return;
   CN.forEach(function(c,i){
     cards[i].hd.textContent=(CSYS==='MKS')?'Merkez':'Kontur';
+    if(c.off){ cards[i].st.textContent='KANAL PASİF'; return; }
     if(D.act && !D.act[i]){ cards[i].st.textContent='BOŞ PROGRAM'; return; }
     var cd=cards[i], B=c.B, k=blockAt(B,t), L=c.L;
     var b=(k>=0)?B[k]:null, done=(!b)||(k===B.length-1&&t>b[1]+1e-6);
@@ -6705,6 +6719,7 @@ def player_cnc_data(cfg, channels_segments, timelines, total_time, start_points=
                                            start_points[i] if start_points else (ch['x0'], ch['y0'])),
                     'fx': (2 if (dia and 'X' in ax) else 1) * (-1 if (cfg.get('plane') or {}).get('hneg') else 1),
                     'fy': (2 if (dia and 'Y' in ax) else 1) * (-1 if (cfg.get('plane') or {}).get('vneg') else 1),
+                    'off': not ch.get('active', True),
                     'yo': round(float(ch.get('y_offset', 0.0)), 4), 'xo': round(float(ch.get('x_offset', 0.0)), 4),
                     'hl': (cfg.get('plane') or {}).get('hl', 'X'), 'vl': (cfg.get('plane') or {}).get('vl', 'Y'),
                     'p0': [round(float(v), 4) for v in (start_points[i] if start_points else (ch['x0'], ch['y0']))]})
@@ -7818,12 +7833,16 @@ with gr.Blocks(title="3 Kanallı CNC Simülatörü") as demo:
         with gr.Column(scale=4, min_width=380):
             cfg_comps = []
             xoff_comps = []
+            act_comps = []
             dia_pairs = []
             tool_files, tool_prevs, tool_trs, tool_dels = [], [], [], []
             with gr.Tabs():
                 for k in range(N_CH):
                     d = DEFAULT_CHANNELS[k]
                     with gr.Tab(f"Kanal {k+1}"):
+                        act = gr.Checkbox(value=True, label="Kanal aktif",
+                                          info="Kapalıyken program silinmeden bu kanal simülasyona katılmaz (boş program gibi).")
+                        act_comps.append(act)
                         x0 = gr.Number(value=d['x0'], label="Başlangıç X")
                         y0 = gr.Number(value=d['y0'], label="Başlangıç Y")
                         tr = gr.Number(value=d['tr'], label="Takım Yarıçapı")
@@ -7988,6 +8007,7 @@ with gr.Blocks(title="3 Kanallı CNC Simülatörü") as demo:
                                  mat_z, mat_beta, mat_cst]
                     cfg_comps += mat_comps
                     cfg_comps += xoff_comps                 # kanal X offsetleri (N_CFG sonuna eklendi)
+                    cfg_comps += act_comps                  # kanal aktif / pasif
                 with gr.Row():
                     pf_use = gr.Checkbox(value=True, label="Ön formu kullan")
                     pf_dx = gr.Number(value=0.0, label="Ön form kaydırma X (mm)")
@@ -8253,4 +8273,4 @@ with gr.Blocks(title="3 Kanallı CNC Simülatörü") as demo:
     # Python varsayılan kodu
     defaults_btn.click(make_defaults_code, inputs=cfg_comps, outputs=defaults_out)
 
-demo.queue(**globals().get("QUEUE_KW", {})).launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)), auth=(APP_USER, APP_PASSWORD))
+demo.queue(**globals().get("QUEUE_KW", {})).launch(server_name=os.environ.get("HOST", "0.0.0.0"), server_port=int(os.environ.get("PORT", 7860)), inbrowser=bool(os.environ.get("OPEN_BROWSER")), auth=((APP_USER, APP_PASSWORD) if APP_USER and APP_PASSWORD else None))
